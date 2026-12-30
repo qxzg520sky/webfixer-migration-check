@@ -3,7 +3,7 @@
  * 网站迁移服务器端自查脚本
  *
  * 用途：在目标网站服务器内部检查：
- * 1. 网站目录中是否仍残留旧域名；
+ * 1. 网站目录中是否仍残留旧域名（支持同时查多个旧域名）；
  * 2. 常见目录/文件权限是否异常；
  * 3. PHP 版本、扩展、错误日志等基础环境；
  * 4. 可选连接数据库，统计文本字段中旧域名命中的表和记录数。
@@ -11,27 +11,36 @@
  * 安全说明：
  * - 本脚本只读取文件和数据库元数据，不修改、不删除、不写入任何业务数据。
  * - 数据库密码不会输出到报告，也不会写入日志。
- * - 请务必设置 ACCESS_KEY，并在检查完成后立即删除本文件。
+ * - 检查完成后请立即删除本文件。
  * - 数据库检查需要在下方填写数据库配置，或通过环境变量传入。
  *
  * 使用方法：
  * 1. 将本文件上传到目标网站根目录，例如 /www/wwwroot/example.com/migrate-selfcheck.php
- * 2. 浏览器访问：
- *    https://example.com/migrate-selfcheck.php?key=你的密钥
- * 3. 也可以命令行运行：
- *    php migrate-selfcheck.php --key=你的密钥 --old-domain=old.example.com --new-domain=new.example.com
- * 4. 检查完成后删除本文件。
+ * 2. 上传后立刻在浏览器打开一次：
+ *    https://example.com/migrate-selfcheck.php?init=1
+ *    脚本会自动生成随机访问密钥（写入同目录 migrate-selfcheck.key.php）并直接打开报告，
+ *    不需要手改脚本里的任何内容。这一步只有第一次有效。
+ * 3. 之后的访问地址（可收藏/复制给别人看）：
+ *    https://example.com/migrate-selfcheck.php?key=生成的密钥&old-domain=old.example.com|www.old.example.com&new-domain=new.example.com
+ * 4. 也可以命令行运行（命令行不需要密钥）：
+ *    php migrate-selfcheck.php --old-domain=old.example.com --new-domain=new.example.com
+ * 5. 检查完成后删除本文件和 migrate-selfcheck.key.php。
  */
 
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
 ini_set('display_errors', '0');
 
 // ===================== 配置区 =====================
-// 必须修改：访问密钥。建议使用 32 位以上随机字符串。
-// 也可通过环境变量 MIGRATE_SELFCHECK_KEY 传入，避免把密钥写进文件。
-define('ACCESS_KEY', getenv('MIGRATE_SELFCHECK_KEY') ?: 'CHANGE_ME_TO_A_RANDOM_KEY');
+// 访问密钥，可以留空。
+// 留空时：第一次打开脚本会自动生成一个 32 位随机密钥，写入同目录的
+//         migrate-selfcheck.key.php，然后直接跳到带 key 的地址，不用手改文件。
+// 想自己指定：把随机串填进下面的引号里即可。
+// 也可以用环境变量 MIGRATE_SELFCHECK_KEY 覆盖。
+// 命令行运行（php migrate-selfcheck.php）不需要密钥。
+$ACCESS_KEY = '';
 
-// 要检查的旧域名，可在命令行或 URL 参数中覆盖。
+// 要检查的旧域名。多个用竖线 | 分隔，例如：old.example.com|www.old.example.com
+// 也可以在 URL 参数 old-domain 或命令行 --old-domain= 里覆盖。
 const DEFAULT_OLD_DOMAIN = 'old.example.com';
 
 // 新域名，仅用于报告展示和可选对比。
@@ -111,30 +120,80 @@ function migrate_normalize_domain(string $domain): string
     return strtolower($domain);
 }
 
-$cli = PHP_SAPI === 'cli';
-$providedKey = $cli ? migrate_cli_arg('key', '') : migrate_request('key', '');
-if (ACCESS_KEY === 'CHANGE_ME_TO_A_RANDOM_KEY') {
-    if ($cli) {
-        fwrite(STDERR, "请先设置 MIGRATE_SELFCHECK_KEY 环境变量，或修改脚本中的 ACCESS_KEY。\n");
-        exit(403);
+/** 解析旧域名列表：支持竖线 |、分号 ; ；、空格、换行分隔；自动补 www. 变体 */
+function migrate_parse_domains(string $raw): array
+{
+    $raw = trim($raw);
+    if ($raw === '') return [];
+    $parts = preg_split('/[|;；,\s]+/u', $raw);
+    $out = [];
+    foreach ($parts as $part) {
+        $d = migrate_normalize_domain((string)$part);
+        if ($d === '' || strpos($d, '.') === false) continue;
+        $out[$d] = true;
+        $out[str_starts_with($d, 'www.') ? substr($d, 4) : 'www.' . $d] = true;
     }
-    http_response_code(403);
-    header('Content-Type: text/html; charset=utf-8');
-    echo '<!doctype html><meta charset="utf-8"><title>未配置访问密钥</title><div style="padding:40px;font-family:sans-serif">请先设置访问密钥后再运行自查脚本。</div>';
-    exit;
-}
-if (!hash_equals(ACCESS_KEY, (string)$providedKey)) {
-    if ($cli) {
-        fwrite(STDERR, "访问密钥错误。请使用 --key=你的密钥\n");
-        exit(403);
-    }
-    http_response_code(403);
-    header('Content-Type: text/html; charset=utf-8');
-    echo '<!doctype html><meta charset="utf-8"><title>禁止访问</title><div style="padding:40px;font-family:sans-serif">403：访问密钥错误。</div>';
-    exit;
+    return array_values(array_keys($out));
 }
 
-$oldDomain = migrate_normalize_domain((string)($cli ? migrate_cli_arg('old-domain', DEFAULT_OLD_DOMAIN) : migrate_request('old-domain', DEFAULT_OLD_DOMAIN)));
+$cli = PHP_SAPI === 'cli';
+$providedKey = $cli ? migrate_cli_arg('key', '') : migrate_request('key', '');
+
+// 密钥来源优先级：环境变量 > 脚本里填的 $ACCESS_KEY > 自动生成的密钥文件
+$keyFile = __DIR__ . DIRECTORY_SEPARATOR . 'migrate-selfcheck.key.php';
+$envKey = trim((string)getenv('MIGRATE_SELFCHECK_KEY'));
+if ($ACCESS_KEY === '' && $envKey !== '') $ACCESS_KEY = $envKey;
+if ($ACCESS_KEY === '' && is_file($keyFile)) {
+    $savedKey = @include $keyFile;
+    if (is_string($savedKey) && trim($savedKey) !== '') $ACCESS_KEY = trim($savedKey);
+}
+
+if (!$cli) {
+    if ($ACCESS_KEY === '') {
+        // 第一次访问：生成随机密钥并写文件，然后跳到带 key 的地址
+        if ((string)($_GET['init'] ?? '') === '1') {
+            $newKey = bin2hex(random_bytes(16));
+            $keyPhp = "<?php\n// 由 migrate-selfcheck.php 自动生成；删除本文件后重新访问 ?init=1 可重新生成。\nreturn '" . $newKey . "';\n";
+            if (@file_put_contents($keyFile, $keyPhp, LOCK_EX) === false) {
+                http_response_code(500);
+                header('Content-Type: text/html; charset=utf-8');
+                echo '<!doctype html><meta charset="utf-8"><div style="padding:40px;font-family:sans-serif;line-height:1.8">'
+                    . '<h2>写入密钥文件失败</h2><p>脚本所在目录不可写。请手动把密钥填进脚本配置区的 $ACCESS_KEY，或给目录写权限后重试。</p></div>';
+                exit;
+            }
+            @chmod($keyFile, 0600);
+            $ACCESS_KEY = $newKey;
+            $params = $_GET;
+            unset($params['init']);
+            $params['key'] = $newKey;
+            $basePath = strtok((string)($_SERVER['REQUEST_URI'] ?? '/'), '?');
+            header('Location: ' . $basePath . '?' . http_build_query($params));
+            exit;
+        }
+
+        http_response_code(403);
+        header('Content-Type: text/html; charset=utf-8');
+        echo '<!doctype html><meta charset="utf-8"><title>未初始化</title><div style="padding:40px;font-family:sans-serif;line-height:1.9;max-width:760px">'
+            . '<h2 style="margin:0 0 12px">自查脚本还没初始化密钥</h2>'
+            . '<p>打开下面这个地址即可完成初始化：会自动生成随机密钥，并直接跳到体检报告。这一步只有第一次有效，之后再用带 key 的链接访问。</p>'
+            . '<p><a href="?init=1">' . htmlspecialchars(strtok((string)($_SERVER['REQUEST_URI'] ?? '/'), '?'), ENT_QUOTES) . '?init=1</a></p>'
+            . '<p style="color:#6b7280;font-size:14px">安全提示：脚本上传到网站后请立刻打开一次完成初始化，避免被别人抢先。如果已经被别人抢先，删除同目录的 migrate-selfcheck.key.php，再访问 <code>?init=1</code> 重新生成即可。</p>'
+            . '</div>';
+        exit;
+    }
+
+    if (!hash_equals($ACCESS_KEY, (string)$providedKey)) {
+        http_response_code(403);
+        header('Content-Type: text/html; charset=utf-8');
+        echo '<!doctype html><meta charset="utf-8"><title>禁止访问</title><div style="padding:40px;font-family:sans-serif;line-height:1.8">'
+            . '403：访问密钥错误。<br><span style="color:#6b7280">密钥在脚本配置区的 $ACCESS_KEY，或同目录 migrate-selfcheck.key.php 里；忘记的话直接访问 <code>?init=1</code> 重新生成。</span></div>';
+        exit;
+    }
+}
+
+$oldDomainRaw = (string)($cli ? migrate_cli_arg('old-domain', DEFAULT_OLD_DOMAIN) : migrate_request('old-domain', DEFAULT_OLD_DOMAIN));
+$oldDomains = migrate_parse_domains($oldDomainRaw);
+$oldDomain = implode(', ', $oldDomains);
 $newDomain = migrate_normalize_domain((string)($cli ? migrate_cli_arg('new-domain', DEFAULT_NEW_DOMAIN) : migrate_request('new-domain', DEFAULT_NEW_DOMAIN)));
 $format = $cli ? 'text' : (migrate_request('format', 'html') === 'json' ? 'json' : 'html');
 
@@ -161,7 +220,7 @@ $report['environment']['memory_limit'] = ini_get('memory_limit');
 $report['environment']['max_execution_time'] = ini_get('max_execution_time');
 $report['environment']['disable_functions'] = ini_get('disable_functions');
 
-function migrate_scan_files(string $root, string $oldDomain): array
+function migrate_scan_files(string $root, array $oldDomains): array
 {
     $hits = [];
     $totalMatches = 0;
@@ -175,27 +234,33 @@ function migrate_scan_files(string $root, string $oldDomain): array
         $path = $file->getPathname();
         $relative = ltrim(str_replace($root, '', $path), DIRECTORY_SEPARATOR);
         $parts = explode(DIRECTORY_SEPARATOR, $relative);
-        if (array_intersect($parts, $GLOBALS['SKIP_DIRS'])) continue;
+        if (array_intersect($parts, SKIP_DIRS)) continue;
+        // 跳过脚本自己和自动生成的密钥文件，避免自己命中自己
+        if ($relative === basename(__FILE__) || $relative === 'migrate-selfcheck.key.php') continue;
 
         $ext = strtolower($file->getExtension());
-        if (in_array($ext, $GLOBALS['SKIP_EXTENSIONS'], true)) continue;
-        if ($file->getSize() > $GLOBALS['MAX_FILE_SIZE']) continue;
+        if (in_array($ext, SKIP_EXTENSIONS, true)) continue;
+        if ($file->getSize() > MAX_FILE_SIZE) continue;
 
         $content = @file_get_contents($path);
         if ($content === false) continue;
 
-        $patterns = [
-            '/https?:\/\/' . preg_quote($oldDomain, '/') . '/i',
-            '/(?:^|[^a-z0-9.\-])' . preg_quote($oldDomain, '/') . '(?:[^a-z0-9.\-]|$)/i',
-        ];
         $count = 0;
-        foreach ($patterns as $pattern) {
-            $count += preg_match_all($pattern, $content);
+        $matched = [];
+        foreach ($oldDomains as $oldDomain) {
+            // 一次正则即可匹配 http://old 和裸域名两种写法，避免重复计数
+            $pattern = '/(?<![a-z0-9.\-])' . preg_quote($oldDomain, '/') . '(?![a-z0-9.\-])/i';
+            $n = preg_match_all($pattern, $content);
+            if ($n > 0) {
+                $count += $n;
+                $matched[$oldDomain] = $n;
+            }
         }
         if ($count > 0) {
             $hits[] = [
                 'path' => $relative,
                 'matches' => $count,
+                'domains' => $matched,
                 'size' => $file->getSize(),
                 'mtime' => date('Y-m-d H:i:s', $file->getMTime()),
             ];
@@ -206,8 +271,8 @@ function migrate_scan_files(string $root, string $oldDomain): array
     return [$hits, $totalMatches];
 }
 
-if ($oldDomain !== '') {
-    [$report['file_hits'], $report['summary']['total_matches']] = migrate_scan_files(SCAN_ROOT, $oldDomain);
+if ($oldDomains) {
+    [$report['file_hits'], $report['summary']['total_matches']] = migrate_scan_files(SCAN_ROOT, $oldDomains);
     $report['summary']['files_with_old_domain'] = count($report['file_hits']);
 }
 
@@ -224,7 +289,13 @@ foreach ($watchDirs as $dir) {
     if (!file_exists($dir)) continue;
     $perms = substr(sprintf('%o', fileperms($dir)), -4);
     $writable = is_writable($dir);
-    $owner = posix_getpwuid(fileowner($dir))['name'] ?? fileowner($dir);
+    $ownerId = @fileowner($dir);
+    if (function_exists('posix_getpwuid')) {
+        $pw = @posix_getpwuid($ownerId);
+        $owner = is_array($pw) && isset($pw['name']) ? $pw['name'] : (string)$ownerId;
+    } else {
+        $owner = (string)$ownerId;
+    }
     if (!$writable) {
         $report['permission_issues'][] = [
             'path' => str_replace(SCAN_ROOT, '.', $dir),
@@ -242,7 +313,7 @@ $dbUser = getenv('MIGRATE_DB_USER') ?: DB_USER;
 $dbPass = getenv('MIGRATE_DB_PASS') ?: DB_PASS;
 $dbPrefix = getenv('MIGRATE_DB_PREFIX') ?: DB_PREFIX;
 
-if ($dbHost && $dbName && $dbUser && $oldDomain !== '') {
+if ($dbHost && $dbName && $dbUser && $oldDomains) {
     try {
         $pdo = new PDO(
             "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4",
@@ -253,7 +324,7 @@ if ($dbHost && $dbName && $dbUser && $oldDomain !== '') {
         $report['database']['enabled'] = true;
 
         $tables = $pdo->query("SHOW TABLES")->fetchAll(PDO::FETCH_COLUMN);
-        $needle = '%' . $oldDomain . '%';
+        $needles = array_map(fn($d) => '%' . $d . '%', $oldDomains);
         foreach ($tables as $table) {
             if ($dbPrefix && strpos($table, $dbPrefix) !== 0) continue;
             $columns = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(PDO::FETCH_ASSOC);
@@ -266,8 +337,15 @@ if ($dbHost && $dbName && $dbUser && $oldDomain !== '') {
             }
             if (!$textColumns) continue;
 
-            $where = implode(' OR ', array_map(fn($c) => "`{$c}` LIKE ?", $textColumns));
-            $params = array_fill(0, count($textColumns), $needle);
+            $conds = [];
+            $params = [];
+            foreach ($textColumns as $col) {
+                foreach ($needles as $needle) {
+                    $conds[] = "`{$col}` LIKE ?";
+                    $params[] = $needle;
+                }
+            }
+            $where = implode(' OR ', $conds);
             $stmt = $pdo->prepare("SELECT COUNT(*) FROM `{$table}` WHERE {$where}");
             $stmt->execute($params);
             $count = (int)$stmt->fetchColumn();
