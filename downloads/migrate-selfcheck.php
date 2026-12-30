@@ -1,57 +1,81 @@
 <?php
 /**
- * 网站迁移服务器端只读自查脚本
- * 功能：扫描文件中的旧域名、检查常见目录权限、统计数据库文本字段命中。
- * 安全：不修改文件、不执行 UPDATE/DELETE、不输出数据库密码。
- * 使用：浏览器或 CLI 均需提供 ACCESS_KEY。
+ * 网站迁移服务器端自查脚本
+ *
+ * 用途：在目标网站服务器内部检查：
+ * 1. 网站目录中是否仍残留旧域名；
+ * 2. 常见目录/文件权限是否异常；
+ * 3. PHP 版本、扩展、错误日志等基础环境；
+ * 4. 可选连接数据库，统计文本字段中旧域名命中的表和记录数。
+ *
+ * 安全说明：
+ * - 本脚本只读取文件和数据库元数据，不修改、不删除、不写入任何业务数据。
+ * - 数据库密码不会输出到报告，也不会写入日志。
+ * - 请务必设置 ACCESS_KEY，并在检查完成后立即删除本文件。
+ * - 数据库检查需要在下方填写数据库配置，或通过环境变量传入。
+ *
+ * 使用方法：
+ * 1. 将本文件上传到目标网站根目录，例如 /www/wwwroot/example.com/migrate-selfcheck.php
+ * 2. 浏览器访问：
+ *    https://example.com/migrate-selfcheck.php?key=你的密钥
+ * 3. 也可以命令行运行：
+ *    php migrate-selfcheck.php --key=你的密钥 --old-domain=old.example.com --new-domain=new.example.com
+ * 4. 检查完成后删除本文件。
  */
 
-// 建议优先通过环境变量 MIGRATE_SELFCHECK_KEY 传入；也可以直接修改下面的默认值。
-const ACCESS_KEY = 'CHANGE_ME_TO_A_RANDOM_KEY';
+error_reporting(E_ALL & ~E_DEPRECATED & ~E_NOTICE);
+ini_set('display_errors', '0');
 
-// 扫描根目录。默认使用当前脚本所在目录；如脚本放在子目录，请改成网站根目录的绝对路径。
+// ===================== 配置区 =====================
+// 必须修改：访问密钥。建议使用 32 位以上随机字符串。
+// 也可通过环境变量 MIGRATE_SELFCHECK_KEY 传入，避免把密钥写进文件。
+define('ACCESS_KEY', getenv('MIGRATE_SELFCHECK_KEY') ?: 'CHANGE_ME_TO_A_RANDOM_KEY');
+
+// 要检查的旧域名，可在命令行或 URL 参数中覆盖。
+const DEFAULT_OLD_DOMAIN = 'old.example.com';
+
+// 新域名，仅用于报告展示和可选对比。
+const DEFAULT_NEW_DOMAIN = 'new.example.com';
+
+// 扫描网站根目录。默认使用本文件所在目录。
 const SCAN_ROOT = __DIR__;
 
-// 未传参数时的默认旧域名/新域名，可留空，运行时通过参数传入。
-const DEFAULT_OLD_DOMAIN = '';
-const DEFAULT_NEW_DOMAIN = '';
+// 扫描时跳过的目录/文件。
+const SKIP_DIRS = [
+    '.git', '.svn', 'node_modules', 'vendor', 'runtime', 'cache',
+    'uploads', 'upload', 'backup', 'backups', 'log', 'logs',
+];
+const SKIP_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'zip', 'gz', 'tar', 'rar', '7z', 'mp4', 'mp3', 'pdf', 'woff', 'woff2', 'ttf', 'eot'];
 
-// 数据库配置。建议优先使用环境变量；留空则跳过数据库检查。
+// 单个文件最大扫描大小，避免读取超大文件。
+const MAX_FILE_SIZE = 5 * 1024 * 1024;
+
+// 数据库配置：建议优先使用环境变量，不要把密码写进文件。
+// 环境变量：MIGRATE_DB_HOST、MIGRATE_DB_PORT、MIGRATE_DB_NAME、MIGRATE_DB_USER、MIGRATE_DB_PASS、MIGRATE_DB_PREFIX
 const DB_HOST = '';
 const DB_PORT = 3306;
 const DB_NAME = '';
 const DB_USER = '';
 const DB_PASS = '';
 const DB_PREFIX = '';
+// ==================================================
 
-// 扫描时跳过的目录和文件扩展名，避免扫描缓存、依赖包和大文件。
-const SKIP_DIRS = [
-    '.git', '.svn', 'node_modules', 'vendor', 'runtime', 'cache', 'logs',
-    'backup', 'backups', 'uploads', 'upload', 'storage', 'public/assets',
-];
-const SKIP_EXTENSIONS = [
-    'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'mp4', 'mp3',
-    'zip', 'rar', '7z', 'tar', 'gz', 'pdf', 'doc', 'docx', 'xls', 'xlsx',
-    'ppt', 'pptx', 'woff', 'woff2', 'ttf', 'eot', 'map', 'lock',
-];
-const MAX_FILE_SIZE = 5 * 1024 * 1024;
-
-function migrate_request(string $key, string $default = ''): string
-{
-    if (isset($_GET[$key])) return (string)$_GET[$key];
-    if (isset($_POST[$key])) return (string)$_POST[$key];
-    return $default;
-}
-
-function migrate_cli_arg(string $name, string $default = ''): string
+function migrate_cli_arg(string $name, $default = '')
 {
     global $argv;
+    if (PHP_SAPI !== 'cli') return $default;
     foreach ($argv as $arg) {
         if (strpos($arg, '--' . $name . '=') === 0) {
             return substr($arg, strlen('--' . $name . '='));
         }
+        if ($arg === '--' . $name) return true;
     }
     return $default;
+}
+
+function migrate_request(string $name, $default = '')
+{
+    return $_GET[$name] ?? $default;
 }
 
 function migrate_h($value): string
@@ -89,8 +113,17 @@ function migrate_normalize_domain(string $domain): string
 
 $cli = PHP_SAPI === 'cli';
 $providedKey = $cli ? migrate_cli_arg('key', '') : migrate_request('key', '');
-$configuredKey = getenv('MIGRATE_SELFCHECK_KEY') ?: ACCESS_KEY;
-if (!hash_equals((string)$configuredKey, (string)$providedKey)) {
+if (ACCESS_KEY === 'CHANGE_ME_TO_A_RANDOM_KEY') {
+    if ($cli) {
+        fwrite(STDERR, "请先设置 MIGRATE_SELFCHECK_KEY 环境变量，或修改脚本中的 ACCESS_KEY。\n");
+        exit(403);
+    }
+    http_response_code(403);
+    header('Content-Type: text/html; charset=utf-8');
+    echo '<!doctype html><meta charset="utf-8"><title>未配置访问密钥</title><div style="padding:40px;font-family:sans-serif">请先设置访问密钥后再运行自查脚本。</div>';
+    exit;
+}
+if (!hash_equals(ACCESS_KEY, (string)$providedKey)) {
     if ($cli) {
         fwrite(STDERR, "访问密钥错误。请使用 --key=你的密钥\n");
         exit(403);
@@ -120,7 +153,6 @@ $report = [
     'summary' => ['files_with_old_domain' => 0, 'total_matches' => 0, 'permission_issues' => 0, 'db_tables' => 0, 'db_rows' => 0],
 ];
 
-// 环境与扩展
 $requiredExtensions = ['pdo', 'pdo_mysql', 'openssl', 'curl', 'mbstring'];
 foreach ($requiredExtensions as $ext) {
     $report['environment'][$ext] = extension_loaded($ext) ? '已启用' : '未启用';
@@ -129,7 +161,6 @@ $report['environment']['memory_limit'] = ini_get('memory_limit');
 $report['environment']['max_execution_time'] = ini_get('max_execution_time');
 $report['environment']['disable_functions'] = ini_get('disable_functions');
 
-// 文件扫描
 function migrate_scan_files(string $root, string $oldDomain): array
 {
     $hits = [];
@@ -153,7 +184,6 @@ function migrate_scan_files(string $root, string $oldDomain): array
         $content = @file_get_contents($path);
         if ($content === false) continue;
 
-        // 同时匹配带协议、不带协议、www 前缀的旧域名。
         $patterns = [
             '/https?:\/\/' . preg_quote($oldDomain, '/') . '/i',
             '/(?:^|[^a-z0-9.\-])' . preg_quote($oldDomain, '/') . '(?:[^a-z0-9.\-]|$)/i',
@@ -181,7 +211,6 @@ if ($oldDomain !== '') {
     $report['summary']['files_with_old_domain'] = count($report['file_hits']);
 }
 
-// 权限检查：只检查网站根目录和常见可写目录，不做修改。
 $watchDirs = [
     SCAN_ROOT,
     SCAN_ROOT . '/runtime',
@@ -195,7 +224,7 @@ foreach ($watchDirs as $dir) {
     if (!file_exists($dir)) continue;
     $perms = substr(sprintf('%o', fileperms($dir)), -4);
     $writable = is_writable($dir);
-    $owner = function_exists('posix_getpwuid') ? (posix_getpwuid(fileowner($dir))['name'] ?? fileowner($dir)) : fileowner($dir);
+    $owner = posix_getpwuid(fileowner($dir))['name'] ?? fileowner($dir);
     if (!$writable) {
         $report['permission_issues'][] = [
             'path' => str_replace(SCAN_ROOT, '.', $dir),
@@ -206,7 +235,6 @@ foreach ($watchDirs as $dir) {
     }
 }
 
-// 数据库检查：只统计，不输出密码，不执行 UPDATE/DELETE。
 $dbHost = getenv('MIGRATE_DB_HOST') ?: DB_HOST;
 $dbPort = (int)(getenv('MIGRATE_DB_PORT') ?: DB_PORT);
 $dbName = getenv('MIGRATE_DB_NAME') ?: DB_NAME;
@@ -224,7 +252,7 @@ if ($dbHost && $dbName && $dbUser && $oldDomain !== '') {
         );
         $report['database']['enabled'] = true;
 
-        $tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+        $tables = $pdo->query("SHOW TABLES")->fetchAll(PDO::FETCH_COLUMN);
         $needle = '%' . $oldDomain . '%';
         foreach ($tables as $table) {
             if ($dbPrefix && strpos($table, $dbPrefix) !== 0) continue;

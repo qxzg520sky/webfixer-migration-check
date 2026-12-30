@@ -103,63 +103,167 @@ function migration_guard_ips(array $dns): ?string
     return null;
 }
 
+function migration_resolve_reference(string $base, string $reference): ?string
+{
+    $reference = trim($reference);
+    if ($reference === '') return null;
+    if (preg_match('#^https?://#i', $reference)) return $reference;
+
+    $baseParts = parse_url($base);
+    if (!$baseParts || empty($baseParts['scheme']) || empty($baseParts['host'])) return null;
+    $scheme = strtolower($baseParts['scheme']);
+    $host = $baseParts['host'];
+    $port = isset($baseParts['port']) ? ':' . $baseParts['port'] : '';
+    $basePath = $baseParts['path'] ?? '/';
+
+    if (str_starts_with($reference, '//')) {
+        return $scheme . ':' . $reference;
+    }
+
+    $query = '';
+    $fragment = '';
+    if (str_contains($reference, '#')) {
+        [$reference, $fragment] = explode('#', $reference, 2);
+    }
+    if (str_contains($reference, '?')) {
+        [$reference, $query] = explode('?', $reference, 2);
+        $query = '?' . $query;
+    }
+
+    if ($reference === '') {
+        $path = $basePath;
+    } elseif (str_starts_with($reference, '/')) {
+        $path = $reference;
+    } else {
+        $directory = substr($basePath, 0, strrpos($basePath, '/') + 1);
+        $path = $directory . $reference;
+    }
+
+    $segments = [];
+    foreach (explode('/', $path) as $segment) {
+        if ($segment === '' || $segment === '.') continue;
+        if ($segment === '..') {
+            array_pop($segments);
+        } else {
+            $segments[] = $segment;
+        }
+    }
+    $normalizedPath = '/' . implode('/', $segments);
+    if ($normalizedPath === '/') $normalizedPath = '/';
+
+    return $scheme . '://' . $host . $port . $normalizedPath . $query . ($fragment !== '' ? '#' . $fragment : '');
+}
+
+function migration_safe_redirect_url(string $base, string $location): ?string
+{
+    $location = trim($location);
+    if ($location === '') return null;
+    $resolved = migration_resolve_reference($base, $location);
+    if (!$resolved) return null;
+    $parts = parse_url($resolved);
+    if (!$parts || empty($parts['host']) || !in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true)) {
+        return null;
+    }
+    $host = $parts['host'];
+    if (!preg_match('/^[A-Za-z0-9.\-]+$/', $host)) return null;
+    $dns = migration_resolve($host);
+    if (migration_guard_ips($dns)) return null;
+    return $resolved;
+}
+
 function migration_curl(string $url, array $options = []): array
 {
-    $ch = curl_init($url);
-    $body = '';
-    $headers = [];
     $maxBody = $options['max_body'] ?? MIGRATION_MAX_BODY;
-
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HEADER => false,
-        CURLOPT_FOLLOWLOCATION => true,
-        CURLOPT_MAXREDIRS => 5,
-        CURLOPT_CONNECTTIMEOUT => 5,
-        CURLOPT_TIMEOUT => $options['timeout'] ?? MIGRATION_TIMEOUT,
-        CURLOPT_SSL_VERIFYPEER => true,
-        CURLOPT_SSL_VERIFYHOST => 2,
-        CURLOPT_USERAGENT => 'Mozilla/5.0 (compatible; WebfixerMigrationCheck/1.0; +https://webtools.webfixer.cn/)',
-        CURLOPT_HTTPHEADER => ['Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'],
-        CURLOPT_WRITEFUNCTION => function ($ch, $chunk) use (&$body, $maxBody) {
-            if (strlen($body) >= $maxBody) return 0;
-            $body .= $chunk;
-            return strlen($chunk);
-        },
-        CURLOPT_HEADERFUNCTION => function ($ch, $line) use (&$headers) {
-            $len = strlen($line);
-            $parts = explode(':', $line, 2);
-            if (count($parts) === 2) {
-                $headers[strtolower(trim($parts[0]))] = trim($parts[1]);
-            }
-            return $len;
-        },
-    ]);
-
+    $timeout = $options['timeout'] ?? MIGRATION_TIMEOUT;
+    $redirectCount = 0;
+    $lastError = '';
+    $lastErrno = 0;
     $start = microtime(true);
-    curl_exec($ch);
-    $elapsed = round((microtime(true) - $start) * 1000);
-    $info = curl_getinfo($ch);
-    $errno = curl_errno($ch);
-    $error = curl_error($ch);
-    curl_close($ch);
 
-    // 达到最大读取体积后主动中断（errno 23）属于预期行为，只要拿到状态码和部分正文即可。
-    $ok = (int)($info['http_code'] ?? 0) > 0;
+    for ($hop = 0; $hop <= 5; $hop++) {
+        $ch = curl_init($url);
+        $body = '';
+        $headers = [];
+
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HEADER => false,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => $timeout,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_USERAGENT => 'Mozilla/5.0 (compatible; WebfixerMigrationCheck/1.0; +https://webtools.webfixer.cn/)',
+            CURLOPT_HTTPHEADER => ['Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'],
+            CURLOPT_WRITEFUNCTION => function ($ch, $chunk) use (&$body, $maxBody) {
+                if (strlen($body) >= $maxBody) return 0;
+                $body .= $chunk;
+                return strlen($chunk);
+            },
+            CURLOPT_HEADERFUNCTION => function ($ch, $line) use (&$headers) {
+                $len = strlen($line);
+                $parts = explode(':', $line, 2);
+                if (count($parts) === 2) {
+                    $headers[strtolower(trim($parts[0]))] = trim($parts[1]);
+                }
+                return $len;
+            },
+        ]);
+
+        curl_exec($ch);
+        $info = curl_getinfo($ch);
+        $errno = curl_errno($ch);
+        $error = curl_error($ch);
+        curl_close($ch);
+
+        $status = (int)($info['http_code'] ?? 0);
+        $lastError = $error;
+        $lastErrno = $errno;
+
+        if ($status >= 300 && $status < 400 && !empty($headers['location'])) {
+            $next = migration_safe_redirect_url($url, $headers['location']);
+            if (!$next) {
+                $lastError = '重定向地址被安全策略拦截，或无法解析到公网地址';
+                $status = 0;
+                break;
+            }
+            $url = $next;
+            $redirectCount++;
+            continue;
+        }
+
+        $elapsed = round((microtime(true) - $start) * 1000);
+        $ok = $status > 0;
+
+        return [
+            'ok' => $ok,
+            'body' => is_string($body) ? $body : '',
+            'headers' => $headers,
+            'status' => $status,
+            'url' => $info['url'] ?? $url,
+            'redirect_count' => $redirectCount,
+            'redirect_url' => $headers['location'] ?? '',
+            'total_time_ms' => $elapsed,
+            'errno' => $errno,
+            'error' => $error,
+            'content_type' => $info['content_type'] ?? '',
+            'effective_ip' => $info['primary_ip'] ?? '',
+        ];
+    }
 
     return [
-        'ok' => $ok,
-        'body' => is_string($body) ? $body : '',
-        'headers' => $headers,
-        'status' => (int)($info['http_code'] ?? 0),
-        'url' => $info['url'] ?? $url,
-        'redirect_count' => (int)($info['redirect_count'] ?? 0),
-        'redirect_url' => $info['redirect_url'] ?? '',
-        'total_time_ms' => $elapsed,
-        'errno' => $errno,
-        'error' => $error,
-        'content_type' => $info['content_type'] ?? '',
-        'effective_ip' => $info['primary_ip'] ?? '',
+        'ok' => false,
+        'body' => '',
+        'headers' => [],
+        'status' => 0,
+        'url' => $url,
+        'redirect_count' => $redirectCount,
+        'redirect_url' => '',
+        'total_time_ms' => round((microtime(true) - $start) * 1000),
+        'errno' => $lastErrno,
+        'error' => $lastError ?: '重定向次数过多',
+        'content_type' => '',
+        'effective_ip' => '',
     ];
 }
 
@@ -249,7 +353,7 @@ function migration_resolve_url(string $base, string $src): ?string
 {
     $src = trim(html_entity_decode($src, ENT_QUOTES, 'UTF-8'));
     if ($src === '' || preg_match('/^(?:javascript|data|mailto|tel|blob):/i', $src)) return null;
-    return (string)@curl_url_resolve($base, $src);
+    return migration_resolve_reference($base, $src);
 }
 
 function migration_collect_images(string $html, string $baseUrl): array
@@ -296,8 +400,7 @@ function migration_check_images(array $urls): array
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_NOBODY => false,
             CURLOPT_RANGE => '0-2047',
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS => 3,
+            CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_CONNECTTIMEOUT => 4,
             CURLOPT_TIMEOUT => MIGRATION_IMAGE_TIMEOUT,
             CURLOPT_SSL_VERIFYPEER => true,
@@ -322,7 +425,6 @@ function migration_check_images(array $urls): array
         $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $errno = curl_errno($ch);
         $error = curl_error($ch);
-        // errno 23 是达到 2KB 读取上限后主动中断，不视为图片请求失败。
         if (($errno && $errno !== 23) || $code === 0) {
             $errors[] = ['url' => $url, 'message' => $error ?: '请求失败'];
         } elseif ($code >= 400) {
@@ -361,7 +463,6 @@ if ($guard) {
 $issues = [];
 $checks = [];
 
-// DNS
 $dnsOk = !empty($dns['a']) || !empty($dns['aaaa']);
 $checks['dns'] = [
     'status' => $dnsOk ? 'pass' : 'fail',
@@ -372,7 +473,6 @@ $checks['dns'] = [
 ];
 if (!$dnsOk) $issues[] = migration_issue('fail', 'DNS 解析失败', $dns['error'], '检查域名拼写、解析记录和服务器是否已绑定域名。');
 
-// 证书（HTTPS 才检测）
 if ($input['scheme'] === 'https') {
     $cert = migration_certificate($input['host'], $input['port']);
     $checks['certificate'] = $cert;
@@ -388,7 +488,6 @@ if ($input['scheme'] === 'https') {
     $issues[] = migration_issue('warn', '当前使用 HTTP 访问', '未检测到 HTTPS 证书。', '建议配置 SSL 证书并将 HTTP 301 跳转到 HTTPS。');
 }
 
-// 首页抓取
 $home = migration_curl($input['url']);
 $checks['http'] = [
     'status' => $home['status'] >= 200 && $home['status'] < 400 ? 'pass' : 'fail',
@@ -406,7 +505,6 @@ if (!$home['ok'] || $home['status'] === 0) {
     $issues[] = migration_issue('fail', '首页返回 HTTP ' . $home['status'], '最终地址：' . $home['url'], '检查伪静态、首页文件、站点配置和错误日志。');
 }
 
-// 跳转与 HTTPS 强制
 $redirect = ['checked' => false, 'http_to_https' => null, 'www_redirect' => null];
 if ($input['scheme'] === 'http') {
     $httpsUrl = 'https://' . $input['host'] . ($input['port'] === 80 ? '' : ':' . $input['port']) . $input['path'] . $input['query'];
@@ -426,7 +524,6 @@ if ($input['scheme'] === 'http') {
 }
 $checks['redirect'] = $redirect;
 
-// 标题、描述
 $title = '';
 $description = '';
 $html = '';
@@ -447,7 +544,6 @@ if ($html !== '') {
     if ($description === '') $issues[] = migration_issue('warn', '缺少 meta description', '首页未检测到描述信息。', '补充 70-160 字的页面描述。');
 }
 
-// 图片 404
 $images = ['total' => 0, 'checked' => 0, 'broken' => [], 'errors' => [], 'limit' => MIGRATION_IMAGE_LIMIT];
 if ($html !== '') {
     $imgUrls = migration_collect_images($html, $home['url']);
@@ -458,7 +554,6 @@ if ($html !== '') {
 }
 $checks['images'] = $images;
 
-// 混合内容
 $mixed = [];
 if ($html !== '' && $input['scheme'] === 'https') {
     $mixed = migration_collect_mixed($html, $home['url']);
@@ -471,7 +566,6 @@ $checks['mixed_content'] = [
     'items' => $mixed,
 ];
 
-// 安全响应头（仅提示）
 $securityHeaders = [];
 foreach (['strict-transport-security', 'x-content-type-options', 'x-frame-options', 'content-security-policy', 'referrer-policy'] as $key) {
     $securityHeaders[$key] = $home['headers'][$key] ?? '';
